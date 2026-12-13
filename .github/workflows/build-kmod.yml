@@ -82,12 +82,18 @@ jobs:
         # Build host tools + cross toolchain first (m4/flex/gcc), otherwise kernel build fails
         make -j$(nproc) tools/compile
         make -j$(nproc) toolchain/compile
-        # Build kernel (with .config containing the FS kmods as =m) then the kmod packages
+        # Build kernel (with .config containing the FS kmods as =m)
         make -j$(nproc) target/linux/compile
-        make -j$(nproc) package/kmod-fs-vfat/compile package/kmod-fs-exfat/compile package/kmod-fs-ntfs3/compile package/kmod-fs-msdos/compile package/kmod-fs-f2fs/compile
-        echo "status=success" >> $GITHUB_OUTPUT
+        # kmod-fs-* are defined in package/kernel/linux/modules/fs.mk (KernelPackage/fs-*),
+        # NOT standalone dirs. The correct package target is package/kernel/linux/compile.
+        echo "target Makefile exists: $(test -f package/kernel/linux/Makefile && echo YES || echo NO)"
+        echo "selected fs kmods in .config:"
+        grep -E '^CONFIG_PACKAGE_kmod-fs-(vfat|exfat|ntfs3|msdos|f2fs)=' .config
+        make -j$(nproc) package/kernel/linux/compile 2>&1 | tee kmod-build.log || { echo "=== parallel failed, retry V=s ==="; make -j1 V=s package/kernel/linux/compile 2>&1 | tee -a kmod-build.log; }
         echo "===== built kmods ====="
         find bin/packages -name 'kmod-fs-*.apk' -o -name 'kmod-nls*.apk' | sort
+        test -n "$(find bin/packages -name 'kmod-fs-vfat*.apk' -print -quit)" || { echo "ERROR: no kmod-fs-vfat apk produced"; tail -80 kmod-build.log; exit 1; }
+        echo "status=success" >> $GITHUB_OUTPUT
 
     - name: Collect kmods
       if: steps.compile.outputs.status == 'success'
