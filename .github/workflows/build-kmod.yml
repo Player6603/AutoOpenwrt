@@ -59,11 +59,11 @@ jobs:
       run: |
         cp zte.config openwrt/.config
         cd openwrt
-        sed -i 's/^# CONFIG_PACKAGE_kmod-fs-vfat is not set/CONFIG_PACKAGE_kmod-fs-vfat=y/' .config
-        sed -i 's/^# CONFIG_PACKAGE_kmod-fs-exfat is not set/CONFIG_PACKAGE_kmod-fs-exfat=y/' .config
-        sed -i 's/^# CONFIG_PACKAGE_kmod-fs-ntfs3 is not set/CONFIG_PACKAGE_kmod-fs-ntfs3=y/' .config
-        sed -i 's/^# CONFIG_PACKAGE_kmod-fs-msdos is not set/CONFIG_PACKAGE_kmod-fs-msdos=y/' .config
-        sed -i 's/^# CONFIG_PACKAGE_kmod-fs-f2fs is not set/CONFIG_PACKAGE_kmod-fs-f2fs=y/' .config
+        sed -i 's/^# CONFIG_PACKAGE_kmod-fs-vfat is not set/CONFIG_PACKAGE_kmod-fs-vfat=m/' .config
+        sed -i 's/^# CONFIG_PACKAGE_kmod-fs-exfat is not set/CONFIG_PACKAGE_kmod-fs-exfat=m/' .config
+        sed -i 's/^# CONFIG_PACKAGE_kmod-fs-ntfs3 is not set/CONFIG_PACKAGE_kmod-fs-ntfs3=m/' .config
+        sed -i 's/^# CONFIG_PACKAGE_kmod-fs-msdos is not set/CONFIG_PACKAGE_kmod-fs-msdos=m/' .config
+        sed -i 's/^# CONFIG_PACKAGE_kmod-fs-f2fs is not set/CONFIG_PACKAGE_kmod-fs-f2fs=m/' .config
         grep -E '^CONFIG_PACKAGE_kmod-fs-(vfat|exfat|ntfs3|msdos|f2fs)=' .config
         make defconfig
 
@@ -79,11 +79,12 @@ jobs:
       run: |
         cd openwrt
         echo -e "$(nproc) threads"
-        # Build toolchain + kernel first (kmods need kernel build tree)
-        make -j$(nproc) target/linux/compile || make -j1 V=s target/linux/compile
-        # Build only the filesystem kmod packages
-        make -j$(nproc) package/kmod-fs-vfat/compile package/kmod-fs-exfat/compile package/kmod-fs-ntfs3/compile package/kmod-fs-msdos/compile package/kmod-fs-f2fs/compile || \
-          make -j1 V=s package/kmod-fs-vfat/compile package/kmod-fs-exfat/compile package/kmod-fs-ntfs3/compile package/kmod-fs-msdos/compile package/kmod-fs-f2fs/compile
+        # Build host tools + cross toolchain first (m4/flex/gcc), otherwise kernel build fails
+        make -j$(nproc) tools/compile
+        make -j$(nproc) toolchain/compile
+        # Build kernel (with .config containing the FS kmods as =m) then the kmod packages
+        make -j$(nproc) target/linux/compile
+        make -j$(nproc) package/kmod-fs-vfat/compile package/kmod-fs-exfat/compile package/kmod-fs-ntfs3/compile package/kmod-fs-msdos/compile package/kmod-fs-f2fs/compile
         echo "status=success" >> $GITHUB_OUTPUT
         echo "===== built kmods ====="
         find bin/packages -name 'kmod-fs-*.apk' -o -name 'kmod-nls*.apk' | sort
