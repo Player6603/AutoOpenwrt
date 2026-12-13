@@ -1,0 +1,106 @@
+name: Build FS KMOD for F7005MV3
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  REPO_URL: https://github.com/fxfall/ZWRT
+  SRC_COMMIT: 7e5ef9ddf22a8ab1bd05dc63e9b042f67e4aef3a
+  TZ: Asia/Shanghai
+
+jobs:
+  build-kmod:
+    runs-on: ubuntu-22.04
+    steps:
+    - name: Checkout config repo
+      uses: actions/checkout@main
+
+    - name: Initialization environment
+      env:
+        DEBIAN_FRONTEND: noninteractive
+      run: |
+        sudo rm -rf /etc/apt/sources.list.d/* /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+        sudo docker image prune --all --force
+        sudo -E apt-get -qq update
+        sudo -E apt-get -qq install ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential bzip2 ccache cmake cpio curl device-tree-compiler fastjar flex gawk gettext gcc-multilib g++-multilib git gperf haveged help2man intltool libc6-dev-i386 libelf-dev libfuse-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses5-dev libncursesw5-dev libpython3-dev libreadline-dev libssl-dev libtool lrzsz mkisofs msmtp ninja-build p7zip p7zip-full patch pkgconf python2.7 python3 python3-pyelftools python3-setuptools qemu-utils rsync scons squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev
+        sudo -E apt-get -qq autoremove --purge
+        sudo -E apt-get -qq clean
+        sudo timedatectl set-timezone "$TZ"
+        sudo mkdir -p /workdir
+        sudo chown $USER:$GROUPS /workdir
+
+    - name: Clone source at exact commit
+      working-directory: /workdir
+      run: |
+        git clone $REPO_URL openwrt
+        cd openwrt
+        git checkout $SRC_COMMIT
+        echo "HEAD: $(git rev-parse HEAD)"
+        ln -sf /workdir/openwrt $GITHUB_WORKSPACE/openwrt
+
+    - name: Load custom feeds
+      run: |
+        [ -e feeds.conf.default ] && mv feeds.conf.default openwrt/feeds.conf.default
+        cp diy-part1.sh openwrt/diy-part1.sh
+        chmod +x openwrt/diy-part1.sh
+        cd openwrt
+        ./diy-part1.sh
+
+    - name: Update feeds
+      run: cd openwrt && ./scripts/feeds update -a
+
+    - name: Install feeds
+      run: cd openwrt && ./scripts/feeds install -a -f
+
+    - name: Load config and enable FS kmods
+      run: |
+        cp zte.config openwrt/.config
+        cd openwrt
+        sed -i 's/^# CONFIG_PACKAGE_kmod-fs-vfat is not set/CONFIG_PACKAGE_kmod-fs-vfat=y/' .config
+        sed -i 's/^# CONFIG_PACKAGE_kmod-fs-exfat is not set/CONFIG_PACKAGE_kmod-fs-exfat=y/' .config
+        sed -i 's/^# CONFIG_PACKAGE_kmod-fs-ntfs3 is not set/CONFIG_PACKAGE_kmod-fs-ntfs3=y/' .config
+        sed -i 's/^# CONFIG_PACKAGE_kmod-fs-msdos is not set/CONFIG_PACKAGE_kmod-fs-msdos=y/' .config
+        sed -i 's/^# CONFIG_PACKAGE_kmod-fs-f2fs is not set/CONFIG_PACKAGE_kmod-fs-f2fs=y/' .config
+        grep -E '^CONFIG_PACKAGE_kmod-fs-(vfat|exfat|ntfs3|msdos|f2fs)=' .config
+        make defconfig
+
+    - name: Download sources
+      run: |
+        cd openwrt
+        make download -j8
+        find dl -size -1024c -exec ls -l {} \;
+        find dl -size -1024c -exec rm -f {} \;
+
+    - name: Compile kernel and FS kmods only
+      id: compile
+      run: |
+        cd openwrt
+        echo -e "$(nproc) threads"
+        # Build toolchain + kernel first (kmods need kernel build tree)
+        make -j$(nproc) target/linux/compile || make -j1 V=s target/linux/compile
+        # Build only the filesystem kmod packages
+        make -j$(nproc) package/kmod-fs-vfat/compile package/kmod-fs-exfat/compile package/kmod-fs-ntfs3/compile package/kmod-fs-msdos/compile package/kmod-fs-f2fs/compile || \
+          make -j1 V=s package/kmod-fs-vfat/compile package/kmod-fs-exfat/compile package/kmod-fs-ntfs3/compile package/kmod-fs-msdos/compile package/kmod-fs-f2fs/compile
+        echo "status=success" >> $GITHUB_OUTPUT
+        echo "===== built kmods ====="
+        find bin/packages -name 'kmod-fs-*.apk' -o -name 'kmod-nls*.apk' | sort
+
+    - name: Collect kmods
+      if: steps.compile.outputs.status == 'success'
+      run: |
+        mkdir -p kmod-out
+        find openwrt/bin/packages -name 'kmod-fs-*.apk' -exec cp {} kmod-out/ \;
+        find openwrt/bin/packages -name 'kmod-nls*.apk' -exec cp {} kmod-out/ \; 2>/dev/null || true
+        ls -la kmod-out
+        echo "FILE_DATE=$(date +%Y%m%d%H%M)" >> $GITHUB_ENV
+
+    - name: Upload kmods
+      if: steps.compile.outputs.status == 'success'
+      uses: actions/upload-artifact@main
+      with:
+        name: kmod-fs-f7005mv3-${{ env.FILE_DATE }}
+        path: kmod-out
+        if-no-files-found: error
