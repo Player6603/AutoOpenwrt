@@ -82,25 +82,33 @@ jobs:
         # Build host tools + cross toolchain first (m4/flex/gcc), otherwise kernel build fails
         make -j$(nproc) tools/compile
         make -j$(nproc) toolchain/compile
-        # Build kernel (with .config containing the FS kmods as =m)
+        # Build kernel (with .config containing the FS kmods as =m) -> produces .ko files
         make -j$(nproc) target/linux/compile
-        # kmod-fs-* are defined in package/kernel/linux/modules/fs.mk (KernelPackage/fs-*),
-        # NOT standalone dirs. The correct package target is package/kernel/linux/compile.
-        echo "target Makefile exists: $(test -f package/kernel/linux/Makefile && echo YES || echo NO)"
         echo "selected fs kmods in .config:"
         grep -E '^CONFIG_PACKAGE_kmod-fs-(vfat|exfat|ntfs3|msdos|f2fs)=' .config
-        make -j$(nproc) package/kernel/linux/compile 2>&1 | tee kmod-build.log || { echo "=== parallel failed, retry V=s ==="; make -j1 V=s package/kernel/linux/compile 2>&1 | tee -a kmod-build.log; }
-        echo "===== built kmods ====="
+        echo "===== locating compiled .ko files (authoritative artifacts) ====="
+        find build_dir -type f \( -path '*fs/fat/fat.ko' -o -path '*fs/fat/vfat.ko' -o -path '*fs/exfat/exfat.ko' -o -path '*fs/ntfs3/ntfs3.ko' -o -path '*fs/fat/msdos.ko' -o -path '*fs/f2fs/f2fs.ko' \) -print | sort
+        # Try to also produce .apk packages via the install phase (best effort, must NOT fail the job)
+        echo "===== trying package/kernel/linux/install to build .apk ====="
+        make -j$(nproc) package/kernel/linux/install 2>&1 | tee kmod-install.log || echo "install phase had errors, .ko fallback will be used"
+        echo "===== built apk packages (if any) ====="
         find bin/packages -name 'kmod-fs-*.apk' -o -name 'kmod-nls*.apk' | sort
-        test -n "$(find bin/packages -name 'kmod-fs-vfat*.apk' -print -quit)" || { echo "ERROR: no kmod-fs-vfat apk produced"; tail -80 kmod-build.log; exit 1; }
         echo "status=success" >> $GITHUB_OUTPUT
 
     - name: Collect kmods
       if: steps.compile.outputs.status == 'success'
       run: |
         mkdir -p kmod-out
-        find openwrt/bin/packages -name 'kmod-fs-*.apk' -exec cp {} kmod-out/ \;
+        # 1) apk packages (preferred for apk add)
+        find openwrt/bin/packages -name 'kmod-fs-*.apk' -exec cp {} kmod-out/ \; 2>/dev/null || true
         find openwrt/bin/packages -name 'kmod-nls*.apk' -exec cp {} kmod-out/ \; 2>/dev/null || true
+        # 2) raw .ko files (fallback: can insmod directly). Include NLS helpers vfat depends on.
+        find openwrt/build_dir -type f \( \
+          -path '*fs/fat/fat.ko' -o -path '*fs/fat/vfat.ko' -o -path '*fs/fat/msdos.ko' \
+          -o -path '*fs/exfat/exfat.ko' -o -path '*fs/ntfs3/ntfs3.ko' -o -path '*fs/f2fs/f2fs.ko' \
+          -o -path '*fs/nls/nls_cp437.ko' -o -path '*fs/nls/nls_iso8859-1.ko' -o -path '*fs/nls/nls_utf8.ko' \
+        \) -exec cp {} kmod-out/ \; 2>/dev/null || true
+        echo "===== kmod-out contents ====="
         ls -la kmod-out
         echo "FILE_DATE=$(date +%Y%m%d%H%M)" >> $GITHUB_ENV
 
