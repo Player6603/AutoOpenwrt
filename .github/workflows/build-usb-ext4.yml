@@ -1,0 +1,123 @@
+name: Build USB-storage + EXT4 KMOD for F7005MV3
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  REPO_URL: https://github.com/fxfall/ZWRT
+  SRC_COMMIT: 7e5ef9ddf22a8ab1bd05dc63e9b042f67e4aef3a
+  TZ: Asia/Shanghai
+
+jobs:
+  build-kmod:
+    runs-on: ubuntu-22.04
+    steps:
+    - name: Checkout config repo
+      uses: actions/checkout@main
+
+    - name: Initialization environment
+      env:
+        DEBIAN_FRONTEND: noninteractive
+      run: |
+        sudo rm -rf /etc/apt/sources.list.d/* /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+        sudo docker image prune --all --force
+        sudo -E apt-get -qq update
+        sudo -E apt-get -qq install ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential bzip2 ccache cmake cpio curl device-tree-compiler fastjar flex gawk gettext gcc-multilib g++-multilib git gperf haveged help2man intltool libc6-dev-i386 libelf-dev libfuse-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses5-dev libncursesw5-dev libpython3-dev libreadline-dev libssl-dev libtool lrzsz mkisofs msmtp ninja-build p7zip p7zip-full patch pkgconf python2.7 python3 python3-pyelftools python3-setuptools qemu-utils rsync scons squashfs-tools subversion swig texinfo uglifyjs unzip vim wget xmlto xxd zlib1g-dev
+        sudo -E apt-get -qq autoremove --purge
+        sudo -E apt-get -qq clean
+        sudo timedatectl set-timezone "$TZ"
+        sudo mkdir -p /workdir
+        sudo chown $USER:$GROUPS /workdir
+
+    - name: Clone source at exact commit
+      working-directory: /workdir
+      run: |
+        git clone $REPO_URL openwrt
+        cd openwrt
+        git checkout $SRC_COMMIT
+        echo "HEAD: $(git rev-parse HEAD)"
+        ln -sf /workdir/openwrt $GITHUB_WORKSPACE/openwrt
+
+    - name: Load custom feeds
+      run: |
+        [ -e feeds.conf.default ] && mv feeds.conf.default openwrt/feeds.conf.default
+        cp diy-part1.sh openwrt/diy-part1.sh
+        chmod +x openwrt/diy-part1.sh
+        cd openwrt
+        ./diy-part1.sh
+
+    - name: Update feeds
+      run: cd openwrt && ./scripts/feeds update -a
+
+    - name: Install feeds
+      run: cd openwrt && ./scripts/feeds install -a -f
+
+    - name: Load config and enable USB disk + EXT4 kmods
+      run: |
+        cp zte.config openwrt/.config
+        cd openwrt
+        # SCSI disk support -> provides sd_mod.ko (scsi_mod is built-in already)
+        sed -i 's/^# CONFIG_PACKAGE_kmod-scsi-core is not set/CONFIG_PACKAGE_kmod-scsi-core=m/' .config
+        grep -q '^CONFIG_PACKAGE_kmod-scsi-core=' .config || echo 'CONFIG_PACKAGE_kmod-scsi-core=m' >> .config
+        # EXT4 filesystem + journaling deps -> ext4.ko jbd2.ko mbcache.ko crc16.ko
+        sed -i 's/^# CONFIG_PACKAGE_kmod-fs-ext4 is not set/CONFIG_PACKAGE_kmod-fs-ext4=m/' .config
+        grep -q '^CONFIG_PACKAGE_kmod-fs-ext4=' .config || echo 'CONFIG_PACKAGE_kmod-fs-ext4=m' >> .config
+        sed -i 's/^# CONFIG_PACKAGE_kmod-lib-crc16 is not set/CONFIG_PACKAGE_kmod-lib-crc16=m/' .config
+        grep -q '^CONFIG_PACKAGE_kmod-lib-crc16=' .config || echo 'CONFIG_PACKAGE_kmod-lib-crc16=m' >> .config
+        echo "===== selected symbols before defconfig ====="
+        grep -E '^CONFIG_PACKAGE_(kmod-scsi-core|kmod-fs-ext4|kmod-lib-crc16)=' .config
+        make defconfig
+        echo "===== selected symbols after defconfig ====="
+        grep -E '^CONFIG_PACKAGE_(kmod-scsi-core|kmod-fs-ext4|kmod-lib-crc16|kmod-fs-ntfs3)=' .config
+
+    - name: Download sources
+      run: |
+        cd openwrt
+        make download -j8
+        find dl -size -1024c -exec ls -l {} \;
+        find dl -size -1024c -exec rm -f {} \;
+
+    - name: Compile host tools + toolchain
+      run: |
+        cd openwrt
+        echo -e "$(nproc) threads"
+        make -j$(nproc) tools/compile
+        make -j$(nproc) toolchain/compile
+
+    - name: Compile kernel (pulls all selected kmod .ko)
+      id: kcompile
+      run: |
+        cd openwrt
+        make -j$(nproc) target/linux/compile
+        echo "===== target .ko produced ====="
+        find build_dir -type f \( -name 'sd_mod.ko' -o -name 'ext4.ko' -o -name 'jbd2.ko' -o -name 'mbcache.ko' -o -name 'crc16.ko' \) -print | sort
+        echo "kernel_ok=1" >> $GITHUB_OUTPUT
+
+    - name: Collect artifacts (raw .ko from build_dir)
+      run: |
+        OUT="$GITHUB_WORKSPACE/usb-ext4-out"
+        mkdir -p "$OUT"
+        cd "$GITHUB_WORKSPACE/openwrt"
+        echo "===== collect kernel modules (.ko) ====="
+        find build_dir -type f \( \
+          -name 'sd_mod.ko' -o -name 'ext4.ko' -o -name 'jbd2.ko' -o -name 'mbcache.ko' -o -name 'crc16.ko' \
+        \) -print | while read f; do echo "  KO $f"; cp -f "$f" "$OUT/"; done
+        echo "===== try .apk packages (best effort) ====="
+        make -j$(nproc) package/kernel/linux/install 2>&1 | tail -20 || echo "install phase skipped"
+        find bin/packages -type f \( -name 'kmod-scsi-core*.apk' -o -name 'kmod-fs-ext4*.apk' -o -name 'kmod-lib-crc16*.apk' \) -exec cp -f {} "$OUT/" \; 2>/dev/null || true
+        echo "===== usb-ext4-out contents ====="
+        ls -la "$OUT"
+        N=$(find "$OUT" -type f | wc -l)
+        echo "collected $N files"
+        if [ "$N" -lt 1 ]; then echo "ERROR: no artifacts collected" && exit 1; fi
+        echo "FILE_DATE=$(date +%Y%m%d%H%M)" >> $GITHUB_ENV
+
+    - name: Upload artifacts
+      uses: actions/upload-artifact@v4
+      with:
+        name: usb-ext4-f7005mv3-${{ env.FILE_DATE }}
+        path: ${{ github.workspace }}/usb-ext4-out
+        if-no-files-found: error
