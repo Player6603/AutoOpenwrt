@@ -1,0 +1,130 @@
+name: Build EXTRA deps for F7005MV3 (libstdcpp6 + fuse + cifs)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  REPO_URL: https://github.com/fxfall/ZWRT
+  SRC_COMMIT: 7e5ef9ddf22a8ab1bd05dc63e9b042f67e4aef3a
+  TZ: Asia/Shanghai
+
+jobs:
+  build-extra:
+    runs-on: ubuntu-22.04
+    steps:
+    - name: Checkout config repo
+      uses: actions/checkout@main
+
+    - name: Initialization environment
+      env:
+        DEBIAN_FRONTEND: noninteractive
+      run: |
+        sudo rm -rf /etc/apt/sources.list.d/* /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+        sudo docker image prune --all --force
+        sudo -E apt-get -qq update
+        sudo -E apt-get -qq install ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential bzip2 ccache cmake cpio curl device-tree-compiler fastjar flex gawk gettext gcc-multilib g++-multilib git gperf haveged help2man intltool libc6-dev-i386 libelf-dev libfuse-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses5-dev libncursesw5-dev libpython3-dev libreadline-dev libssl-dev libtool lrzsz mkisofs msmtp ninja-build p7zip p7zip-full patch pkgconf python2.7 python3 python3-pyelftools python3-setuptools qemu-utils rsync scons squashfs-tools subversion swig texinfo uglifyjs unzip vim wget xmlto xxd zlib1g-dev
+        sudo -E apt-get -qq autoremove --purge
+        sudo -E apt-get -qq clean
+        sudo timedatectl set-timezone "$TZ"
+        sudo mkdir -p /workdir
+        sudo chown $USER:$GROUPS /workdir
+
+    - name: Clone source at exact commit
+      working-directory: /workdir
+      run: |
+        git clone $REPO_URL openwrt
+        cd openwrt
+        git checkout $SRC_COMMIT
+        echo "HEAD: $(git rev-parse HEAD)"
+        ln -sf /workdir/openwrt $GITHUB_WORKSPACE/openwrt
+
+    - name: Load custom feeds
+      run: |
+        [ -e feeds.conf.default ] && mv feeds.conf.default openwrt/feeds.conf.default
+        cp diy-part1.sh openwrt/diy-part1.sh
+        chmod +x openwrt/diy-part1.sh
+        cd openwrt
+        ./diy-part1.sh
+
+    - name: Update feeds
+      run: cd openwrt && ./scripts/feeds update -a
+
+    - name: Install feeds
+      run: cd openwrt && ./scripts/feeds install -a -f
+
+    - name: Load config and enable extra deps
+      run: |
+        cp zte.config openwrt/.config
+        cd openwrt
+        # C++ runtime (provides libstdcpp6 / libstdc++.so.6, GCC 14.3, ABI_VERSION 6)
+        sed -i 's/^# CONFIG_PACKAGE_libstdcpp is not set/CONFIG_PACKAGE_libstdcpp=y/' .config
+        grep -q '^CONFIG_PACKAGE_libstdcpp=' .config || echo 'CONFIG_PACKAGE_libstdcpp=y' >> .config
+        # FUSE userspace filesystem support (kmod-fuse)
+        sed -i 's/^# CONFIG_PACKAGE_kmod-fuse is not set/CONFIG_PACKAGE_kmod-fuse=m/' .config
+        grep -q '^CONFIG_PACKAGE_kmod-fuse=' .config || echo 'CONFIG_PACKAGE_kmod-fuse=m' >> .config
+        # CIFS support (kmod-fs-cifs) -- defconfig will pull in all crypto/nls/netfs deps as =m
+        sed -i 's/^# CONFIG_PACKAGE_kmod-fs-cifs is not set/CONFIG_PACKAGE_kmod-fs-cifs=m/' .config
+        grep -q '^CONFIG_PACKAGE_kmod-fs-cifs=' .config || echo 'CONFIG_PACKAGE_kmod-fs-cifs=m' >> .config
+        echo "===== selected symbols before defconfig ====="
+        grep -E '^CONFIG_PACKAGE_(libstdcpp|kmod-fuse|kmod-fs-cifs)=' .config
+        make defconfig
+        echo "===== selected symbols after defconfig ====="
+        grep -E '^CONFIG_PACKAGE_(libstdcpp|kmod-fuse|kmod-fs-cifs|kmod-fs-smbfs-common|kmod-fs-netfs|kmod-dnsresolver)=' .config
+
+    - name: Download sources
+      run: |
+        cd openwrt
+        make download -j8
+        find dl -size -1024c -exec ls -l {} \;
+        find dl -size -1024c -exec rm -f {} \;
+
+    - name: Compile host tools + toolchain
+      run: |
+        cd openwrt
+        echo -e "$(nproc) threads"
+        make -j$(nproc) tools/compile
+        make -j$(nproc) toolchain/compile
+
+    - name: Compile kernel (pulls all selected kmod .ko)
+      id: kcompile
+      run: |
+        cd openwrt
+        make -j$(nproc) target/linux/compile
+        echo "===== fuse/cifs related .ko produced ====="
+        find build_dir -type f \( -name 'fuse.ko' -o -name 'cifs.ko' -o -name 'cifs_md4.ko' -o -name 'cifs_arc4.ko' -o -name 'smb_compress.ko' \) -print | sort
+        echo "kernel_ok=1" >> $GITHUB_OUTPUT
+
+    - name: Build install (produce .apk packages)
+      run: |
+        cd openwrt
+        # toolchain libstdcpp apk
+        echo "===== build libstdcpp package ====="
+        make -j$(nproc) package/libs/toolchain/install 2>&1 | tee libstdcpp-install.log || echo "libstdcpp install had errors"
+        # kernel module apks (fuse, cifs + deps)
+        echo "===== build kernel module apks ====="
+        make -j$(nproc) package/kernel/linux/install 2>&1 | tee kmod-install.log || echo "kmod install had errors"
+        echo "===== produced apks ====="
+        find bin/packages -type f \( -name 'libstdcpp*.apk' -o -name 'kmod-fuse*.apk' -o -name 'kmod-fs-cifs*.apk' -o -name 'kmod-crypto*.apk' -o -name 'kmod-fs-smbfs*.apk' -o -name 'kmod-fs-netfs*.apk' -o -name 'kmod-dnsresolver*.apk' -o -name 'kmod-nls*.apk' -o -name 'kmod-asn1*.apk' -o -name 'kmod-oid*.apk' \) -print | sort
+
+    - name: Collect artifacts
+      run: |
+        mkdir -p extra-out
+        cd openwrt
+        # all apks that could be needed by fuse/cifs/libstdcpp dependency chain
+        find bin/packages -type f -name '*.apk' | grep -E '/(libstdcpp|kmod-)' | while read f; do cp "$f" ../extra-out/; done
+        # raw .ko fallback for fuse/cifs family
+        find build_dir -type f \( -name 'fuse.ko' -o -name 'cifs.ko' -o -name 'cifs_md4.ko' -o -name 'cifs_arc4.ko' -o -name 'smb_compress.ko' -o -name 'netfs.ko' \) -exec cp {} ../extra-out/ \; 2>/dev/null || true
+        cd ..
+        echo "===== extra-out contents ====="
+        ls -la extra-out | head -80
+        echo "FILE_DATE=$(date +%Y%m%d%H%M)" >> $GITHUB_ENV
+
+    - name: Upload artifacts
+      uses: actions/upload-artifact@main
+      with:
+        name: extra-deps-f7005mv3-${{ env.FILE_DATE }}
+        path: extra-out
+        if-no-files-found: error
