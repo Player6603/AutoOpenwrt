@@ -97,34 +97,33 @@ jobs:
         find build_dir -type f \( -name 'fuse.ko' -o -name 'cifs.ko' -o -name 'cifs_md4.ko' -o -name 'cifs_arc4.ko' -o -name 'smb_compress.ko' \) -print | sort
         echo "kernel_ok=1" >> $GITHUB_OUTPUT
 
-    - name: Build install (produce .apk packages)
+    - name: Collect artifacts (raw files from build_dir)
       run: |
-        cd openwrt
-        # toolchain libstdcpp apk
-        echo "===== build libstdcpp package ====="
-        make -j$(nproc) package/libs/toolchain/install 2>&1 | tee libstdcpp-install.log || echo "libstdcpp install had errors"
-        # kernel module apks (fuse, cifs + deps)
-        echo "===== build kernel module apks ====="
-        make -j$(nproc) package/kernel/linux/install 2>&1 | tee kmod-install.log || echo "kmod install had errors"
-        echo "===== produced apks ====="
-        find bin/packages -type f \( -name 'libstdcpp*.apk' -o -name 'kmod-fuse*.apk' -o -name 'kmod-fs-cifs*.apk' -o -name 'kmod-crypto*.apk' -o -name 'kmod-fs-smbfs*.apk' -o -name 'kmod-fs-netfs*.apk' -o -name 'kmod-dnsresolver*.apk' -o -name 'kmod-nls*.apk' -o -name 'kmod-asn1*.apk' -o -name 'kmod-oid*.apk' \) -print | sort
-
-    - name: Collect artifacts
-      run: |
-        mkdir -p extra-out
-        cd openwrt
-        # all apks that could be needed by fuse/cifs/libstdcpp dependency chain
-        find bin/packages -type f -name '*.apk' | grep -E '/(libstdcpp|kmod-)' | while read f; do cp "$f" ../extra-out/; done
-        # raw .ko fallback for fuse/cifs family
-        find build_dir -type f \( -name 'fuse.ko' -o -name 'cifs.ko' -o -name 'cifs_md4.ko' -o -name 'cifs_arc4.ko' -o -name 'smb_compress.ko' -o -name 'netfs.ko' \) -exec cp {} ../extra-out/ \; 2>/dev/null || true
-        cd ..
+        OUT="$GITHUB_WORKSPACE/extra-out"
+        mkdir -p "$OUT"
+        cd "$GITHUB_WORKSPACE/openwrt"
+        echo "===== collect kernel modules (.ko) ====="
+        find build_dir -type f \( \
+          -name 'fuse.ko' -o -name 'cifs.ko' -o -name 'cifs_md4.ko' -o -name 'cifs_arc4.ko' \
+          -o -name 'smb_compress.ko' -o -name 'netfs.ko' -o -name 'dns_resolver.ko' \
+          -o -name 'nls.ko' -o -name 'nls_ucs2_utils.ko' -o -name 'md4.ko' -o -name 'arc4.ko' \
+        \) -print | while read f; do echo "  KO $f"; cp -f "$f" "$OUT/"; done
+        echo "===== collect libstdc++ runtime ====="
+        find build_dir -type f \( -name 'libstdc++.so.*' -o -name 'libstdc++.so' \) -print | while read f; do echo "  SO $f"; cp -fL "$f" "$OUT/"; done
+        echo "===== collect any produced .apk (best effort) ====="
+        if [ -d bin/packages ]; then
+          find bin/packages -type f \( -name 'libstdcpp*.apk' -o -name 'kmod-fuse*.apk' -o -name 'kmod-fs-cifs*.apk' \) -exec cp -f {} "$OUT/" \; 2>/dev/null || true
+        fi
         echo "===== extra-out contents ====="
-        ls -la extra-out | head -80
+        ls -la "$OUT"
+        N=$(find "$OUT" -type f | wc -l)
+        echo "collected $N files"
+        if [ "$N" -lt 1 ]; then echo "ERROR: no artifacts collected" && exit 1; fi
         echo "FILE_DATE=$(date +%Y%m%d%H%M)" >> $GITHUB_ENV
 
     - name: Upload artifacts
-      uses: actions/upload-artifact@main
+      uses: actions/upload-artifact@v4
       with:
         name: extra-deps-f7005mv3-${{ env.FILE_DATE }}
-        path: extra-out
+        path: ${{ github.workspace }}/extra-out
         if-no-files-found: error
